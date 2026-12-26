@@ -17,8 +17,8 @@ use std::net::{TcpListener, UdpSocket};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tracing_subscriber::filter::LevelFilter;
@@ -344,6 +344,59 @@ document.body.style.background = 'rgb(255, 0, 0)';
 addEventListener('message', () => (document.body.style.background = 'rgb(0, 0, 255)'));
 "#;
 
+/// What the page of `rules` gets for its own files, what it may not do, and what it cannot read of
+/// the pages beside it.
+const RULES: &str = r#"'use strict';
+const answer = async path => {
+  const it = await fetch(path);
+  const head = name => it.headers.get(name);
+  const length = (await it.arrayBuffer()).byteLength;
+  return [it.status, head('content-type'), head('cache-control'), head('content-security-policy'), length];
+};
+const read = what => {
+  try {
+    return what() === null ? 'nothing' : 'read';
+  } catch (error) {
+    return error.name;
+  }
+};
+const click = attributes => {
+  const link = Object.assign(document.createElement('a'), attributes);
+  document.body.append(link);
+  link.click();
+};
+(async () => {
+  const files = {};
+  for (const path of ['index.html', 'app.js', 'style.css', 'data.json', 'server.lua']) {
+    files[path] = await answer(path);
+  }
+  const times = [];
+  for (let at = 0; at < 20; at++) {
+    const start = performance.now();
+    await (await fetch('big.bin')).arrayBuffer();
+    times.push(performance.now() - start);
+  }
+  times.sort((a, b) => a - b);
+  const others = [...Array(parent.frames.length).keys()]
+    .map(at => parent.frames[at])
+    .filter(it => it !== window);
+  const around = {
+    parent: read(() => parent.document),
+    pages: others.length,
+    document: others.map(it => read(() => it.document)),
+    storage: others.map(it => read(() => it.localStorage)),
+    own: read(() => localStorage.getItem('kept')),
+  };
+  const opened = window.open('index.html') !== null;
+  click({ href: 'index.html', target: '_blank' });
+  click({ href: 'data.json', download: 'sixm-refused.json' });
+  fetch('/__callback/report', {
+    method: 'POST',
+    body: JSON.stringify({ files, median: times[10], slowest: times[19], around, opened }),
+  });
+})();
+"#;
+
 /// The files of the resources.
 #[derive(Default)]
 struct Packages {
@@ -366,6 +419,9 @@ impl Files for Packages {
             }
             ("form", "app.js") => FORM,
             ("paint", "app.js") => PAINT,
+            ("rules", "app.js") => RULES,
+            (_, "style.css") => "body { margin: 0 }",
+            (_, "big.bin") => return Some(vec![7; 64 * 1024]),
             // Says so each time it is loaded.
             ("menu", "app.js") => "fetch('/__callback/here', { method: 'POST', body: '1' });",
             // A ground, and a box on it when its script asks.
@@ -402,7 +458,7 @@ impl Files for Packages {
 }
 
 fn page_of(resource: &str, callbacks: &[&str]) -> PageDescriptor {
-    let files = ["app.js", "data.json", "worker.js"]
+    let files = ["app.js", "data.json", "worker.js", "style.css", "big.bin"]
         .map(str::to_owned)
         .to_vec();
     let callbacks = callbacks.iter().map(|it| CallbackName::new(*it).unwrap());
@@ -521,6 +577,108 @@ fn serves_the_pages_of_resources(data: &Path) {
         said,
         r#"{"from":"https://app.sixm","message":{"kind":"again"}}"#
     );
+    backend.shutdown().unwrap();
+}
+
+/// What the client logged, for the parts that look for a line of a page.
+static LOGGED: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+/// Prints as the test's own writer does, and keeps what it printed.
+struct Kept;
+
+impl io::Write for Kept {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        print!("{}", String::from_utf8_lossy(buffer));
+        LOGGED.lock().unwrap().extend_from_slice(buffer);
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn logged(what: &str) -> usize {
+    let logged = LOGGED.lock().unwrap();
+    let text = String::from_utf8_lossy(&logged);
+    text.lines().filter(|it| it.contains(what)).count()
+}
+
+/// Every answer to a page has its type and the policy, byte for byte; a page opens no window, saves
+/// no file and reads nothing of the page beside it.
+fn keeps_each_page_to_itself(data: &Path) {
+    let launcher = BundleLauncher::new(data.to_owned());
+    let clock = Arc::new(VirtualClock::new(0, 0));
+    let files = Arc::new(Packages::default());
+    let mut backend = CefBackend::new(Arc::new(launcher), files, || Some(0), clock);
+    backend.start(&UiConfig::default(), None).unwrap();
+    next(&mut backend);
+    let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let downloads = std::env::var_os(home).map(PathBuf::from).unwrap();
+    let saved = downloads.join("Downloads").join("sixm-refused.json");
+    // The page beside, which stored something under its own origin.
+    let mut seen = Vec::new();
+    backend
+        .create_page(PageId::new(2), &page_of("store", &["kept"]))
+        .unwrap();
+    question(&mut backend, &mut seen, "kept");
+    let popups = logged("'allow-popups'");
+    backend
+        .create_page(PageId::new(1), &page_of("rules", &["report"]))
+        .unwrap();
+    let (.., said) = question(&mut backend, &mut seen, "report");
+    let said: serde_json::Value = serde_json::from_str(&said).unwrap();
+
+    let policy = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+                  img-src 'self' data:; connect-src 'self'";
+    for (path, kind, length) in [
+        ("index.html", "text/html", None),
+        ("app.js", "text/javascript", Some(RULES.len())),
+        ("style.css", "text/css", None),
+        ("data.json", "application/json", Some(2)),
+    ] {
+        let got = &said["files"][path];
+        let kind = format!("{kind}; charset=utf-8");
+        assert_eq!(got[0], 200, "{path}: {got}");
+        assert_eq!(got[1], kind.as_str(), "{path}: {got}");
+        assert_eq!(got[2], "no-store", "{path}: {got}");
+        assert_eq!(got[3], policy, "{path}: {got}");
+        if let Some(length) = length {
+            assert_eq!(got[4], length, "{path}: {got}");
+        }
+    }
+    // Not declared: no body, and the policy all the same.
+    let got = &said["files"]["server.lua"];
+    let refused = serde_json::json!([404, null, "no-store", policy, 0]);
+    assert_eq!(*got, refused);
+
+    let around = serde_json::json!({
+        "parent": "SecurityError",
+        "pages": 1,
+        "document": ["SecurityError"],
+        "storage": ["SecurityError"],
+        "own": "nothing",
+    });
+    assert_eq!(said["around"], around);
+
+    // 64 KiB, from the page's request to its bytes. ui.md §6 asks for 2 ms in process; a shared
+    // runner is no place to hold that, so the numbers are printed.
+    let (median, slowest) = (&said["median"], &said["slowest"]);
+    // Past the capture of `cargo test`, as the adapters are.
+    let mut out = io::stderr();
+    writeln!(out, "64 KiB: median {median} ms, slowest {slowest} ms").unwrap();
+    assert!(median.as_f64().unwrap() < 500.0, "{median} ms");
+
+    assert_eq!(said["opened"], false);
+    // One line for each of the two windows it asked for.
+    wait_for("the refused windows in the log", || {
+        (logged("'allow-popups'") == popups + 2).then_some(())
+    });
+    // A window that opened all the same would have run the page again.
+    std::thread::sleep(Duration::from_secs(3));
+    backend.drain_events(&mut seen).unwrap();
+    assert_eq!(asked(&seen, "report").len(), 1, "{seen:?}");
+    assert!(!saved.exists(), "{}", saved.display());
     backend.shutdown().unwrap();
 }
 
@@ -775,7 +933,7 @@ fn the_helper_runs_in_the_sandbox_or_not_at_all() {
     // The helper logs as much as the client does.
     tracing_subscriber::fmt()
         .with_max_level(LevelFilter::INFO)
-        .with_test_writer()
+        .with_writer(|| Kept)
         .init();
     install(&zip, &data.0);
     let found = check_install(&data.0).unwrap();
@@ -793,6 +951,7 @@ fn the_helper_runs_in_the_sandbox_or_not_at_all() {
     let mut parts: Vec<Part<'_>> = vec![
         ("sandbox", Box::new(|| runs_in_the_sandbox(data, program))),
         ("pages", Box::new(|| serves_the_pages_of_resources(data))),
+        ("rules", Box::new(|| keeps_each_page_to_itself(data))),
         ("network", Box::new(|| reaches_no_network(data))),
         (
             "storage",
