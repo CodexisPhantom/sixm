@@ -38,7 +38,10 @@ pub mod crash;
 pub mod detour;
 #[cfg(feature = "spike")]
 pub mod error;
-#[cfg(all(any(windows, test), feature = "spike"))]
+#[cfg(all(
+    any(windows, test, all(target_os = "linux", target_arch = "x86_64")),
+    feature = "spike"
+))]
 mod event_queue;
 #[cfg(all(windows, feature = "spike"))]
 mod ffi;
@@ -84,3 +87,23 @@ mod work;
 
 #[cfg(feature = "spike")]
 pub use error::{Error, Result};
+
+/// Whether a switch of ours is on in the environment: only for who asks for it.
+#[cfg(any(
+    windows,
+    all(target_os = "linux", target_arch = "x86_64", feature = "dev-tools")
+))]
+fn is_on(variable: &str) -> bool {
+    parse_switch(std::env::var(variable).ok().as_deref())
+}
+
+#[cfg(any(
+    windows,
+    all(target_os = "linux", target_arch = "x86_64", feature = "dev-tools")
+))]
+fn parse_switch(value: Option<&str>) -> bool {
+    matches!(
+        value.map(str::trim),
+        Some(text) if matches!(text.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+    )
+}

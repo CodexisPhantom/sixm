@@ -14,6 +14,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use sixm_client_core::bridge;
+use sixm_client_core::visit::News;
 use sixm_common::{Role, paths};
 use sixm_telemetry::paths::known_servers_file;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -21,7 +22,7 @@ use tokio::net::unix::pipe;
 use tokio::time::timeout;
 
 use super::ModLog;
-use super::abi::{LOG_ERROR, PROGRAM_NETWORK, ProgramRun, ProgramStarted, ProgramsApi};
+use super::abi::{LOG_ERROR, PROGRAM_NETWORK, ProgramRun, ProgramStarted, ProgramsApi, Utf8};
 use crate::launch::Launch;
 use crate::session;
 
@@ -31,6 +32,29 @@ pub const HELPER: &str = "sixm-net-helper";
 const LAST_WORDS: Duration = Duration::from_millis(500);
 /// Pieces of what a helper writes to its errors that reach our log. The rest is read and dropped.
 const ERRORS_LOGGED: usize = 64;
+
+/// How long a message over the game is shown.
+const TOAST_MS: u32 = 8000;
+
+/// PengVIn's short messages over the game, which tell the player what becomes of the server.
+#[derive(Clone, Copy)]
+pub(super) struct Toast {
+    pub ctx: usize,
+    pub toast: unsafe extern "C" fn(usize, Utf8, u32),
+}
+
+impl Toast {
+    fn hear(self, news: &News) {
+        let text = match news {
+            News::Connecting => return,
+            News::Connected => "SixM: connected to the server".to_owned(),
+            News::Refused(trouble) => format!("SixM: not on the server: {}", trouble.message),
+            News::Ended(trouble) => format!("SixM: left the server: {}", trouble.message),
+        };
+        // SAFETY: PengVIn's own function with its own context, and a text that outlives the call.
+        unsafe { (self.toast)(self.ctx, Utf8::new(&text), TOAST_MS) };
+    }
+}
 
 /// The session with the server, on the thread of the network.
 pub(super) struct Connection {
@@ -49,6 +73,7 @@ impl Connection {
         programs: ProgramsApi,
         mod_dir: &Path,
         log: ModLog,
+        toast: Toast,
     ) -> Option<Self> {
         let report = launch.report.clone();
         let pair = UnixStream::pair().and_then(|(ours, theirs)| {
@@ -86,6 +111,7 @@ impl Connection {
                     joins,
                     |news| {
                         if !is_stopping.load(Ordering::Relaxed) {
+                            toast.hear(&news);
                             tell(news);
                         }
                     },

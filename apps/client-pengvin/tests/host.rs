@@ -18,8 +18,8 @@ use sixm_game_api::Vec3;
 use sixm_gta6::cell::{float, vector};
 use sixm_gta6::{BuildData, BuildId, Image};
 use sixm_host::pengvin::{
-    ABI_VERSION, HELPER, HostApi, LIBRARY, LOG_ERROR, MemoryApi, ModCallbacks, PROGRAM_NETWORK,
-    ProgramRun, ProgramStarted, ProgramsApi, Utf8,
+    ABI_VERSION, HELPER, HostApi, InputApi, LIBRARY, LOG_ERROR, MemoryApi, ModCallbacks,
+    PROGRAM_NETWORK, ProgramRun, ProgramStarted, ProgramsApi, Utf8,
 };
 use sixm_layers::status::{self, Phase, ServerState, Status};
 use sixm_layers::{Channel, ConnectOrigin, LaunchRequest, Ticket, handoff};
@@ -44,6 +44,8 @@ const FUNCTIONS: usize = 0x6000;
 static PROGRAMS: Mutex<Vec<(Child, u32)>> = Mutex::new(Vec::new());
 /// Where the fake game is mapped.
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// What the mod showed over the game.
+static TOASTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// What the mod told the log of PengVIn.
 static SAID: Mutex<Vec<(u8, String)>> = Mutex::new(Vec::new());
 
@@ -288,6 +290,30 @@ unsafe extern "C" fn run_program(
     0
 }
 
+/// What the mod showed the player over the game.
+unsafe extern "C" fn toast(_: usize, message: Utf8, _: u32) {
+    // SAFETY: the mod gives a text that lives for the call.
+    let message = unsafe { message.text() };
+    TOASTS.lock().expect("not poisoned").push(message);
+}
+
+/// The mod has no page yet, so it never asks for the input.
+extern "C" fn focus(_: usize, _: bool) -> bool {
+    false
+}
+
+extern "C" fn block_title(_: usize, _: u32) {}
+
+extern "C" fn is_key_down(_: u8) -> bool {
+    false
+}
+
+extern "C" fn set_cursor_visible(_: usize, _: bool) {}
+
+extern "C" fn window_focused() -> bool {
+    true
+}
+
 unsafe extern "C" fn say(_: usize, level: u8, message: Utf8) {
     // SAFETY: the mod gives a text that lives for the call.
     let message = unsafe { message.text() };
@@ -319,7 +345,8 @@ fn load(folder: &Path, abi_version: u32) -> Mod {
         data_dir: Utf8::new(mod_dir),
         ctx: 0,
         log: say,
-        unused_before_memory: [0; 22],
+        toast,
+        unused_before_memory: [0; 21],
         memory: MemoryApi {
             read,
             write,
@@ -328,7 +355,17 @@ fn load(folder: &Path, abi_version: u32) -> Mod {
             title_tls_block,
             win32_tid,
         },
-        unused_after_memory: [0; 50],
+        unused_before_input: [0; 8],
+        input: InputApi {
+            ctx: 0,
+            focus,
+            block_title,
+            is_key_down,
+            unused: [0; 3],
+            set_cursor_visible,
+            window_focused,
+        },
+        unused_after_input: [0; 33],
         mod_dir: Utf8::new(mod_dir),
         unused_before_programs: [0; 60],
         programs: ProgramsApi {
@@ -451,6 +488,14 @@ fn it_loads_ticks_and_stops_its_threads() {
         let before = threads().len();
         let client = load(root, ABI_VERSION);
         assert!(client.accepted, "{:?}", said(LOG_ERROR));
+        let on_key = client.callbacks.on_key.expect("on_key");
+        let on_mouse = client.callbacks.on_mouse.expect("on_mouse");
+        // SAFETY: the callbacks of the mod.
+        let is_taken = unsafe {
+            on_key(client.callbacks.user, 0x41, true, 0, 0)
+                || on_mouse(client.callbacks.user, 1, 2, 3, 0)
+        };
+        assert!(!is_taken, "no page has the input");
         // In a menu there is no player, and nothing is asked of the game.
         ticks(&client.callbacks, 1..=10, false);
         ticks(&client.callbacks, 11..=1010, true);
@@ -619,10 +664,15 @@ fn the_game_goes_on_when_the_helper_dies() {
         waits_for("the news", || {
             code(root).as_deref() == Some("not-connected")
         });
+        // The log gets its line just after the status file.
+        waits_for("the line in the log", || !said(LOG_ERROR).is_empty());
         let status = status(root);
         assert_eq!(status.server_state, ServerState::Refused);
         let why = status.last_error.expect("why").message;
         assert!(why.contains("network helper"), "{why}");
+        let toasts = TOASTS.lock().expect("not poisoned").clone();
+        let last = toasts.last().expect("the player is told");
+        assert!(last.contains("network helper"), "{toasts:?}");
         ticks(&client.callbacks, 3..=100, true);
         let errors = said(LOG_ERROR);
         let [line] = &errors[..] else {

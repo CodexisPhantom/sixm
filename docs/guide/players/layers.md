@@ -28,6 +28,8 @@ with the game.
   keeps the lines that you have added.
 - PengVIn gives the game no network. SixM reaches the server through a small program in the same folder,
   `sixm-net-helper`, for which its `mod.toml` asks for the network (`network = true`). It ends with the game.
+- What becomes of the server is told in short messages over the game: connected, not let in and why, or left.
+- Pages of server resources (menus, phones) do not show with PengVIn yet. Their scripts run without them.
 - If you have switched `sixm` off in PengVIn, a start from SixM switches it on again, and says so. An update does not.
 - **Cancel** ends PengVIn and the game it has started.
 

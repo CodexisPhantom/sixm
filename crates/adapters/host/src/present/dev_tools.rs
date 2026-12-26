@@ -67,7 +67,7 @@ static METRICS: Mutex<String> = Mutex::new(String::new());
 
 /// Switches the overlay on when `SIXM_OVERLAY` asks for it.
 pub(crate) fn start(registry: &Registry) -> HostResult<()> {
-    if super::is_on("SIXM_OVERLAY") {
+    if crate::is_on("SIXM_OVERLAY") {
         let cost = registry.histogram(names::CLIENT_OVERLAY_COST_US, COST_BOUNDS_US)?;
         let _ = COST.set(cost);
         set_enabled(true);

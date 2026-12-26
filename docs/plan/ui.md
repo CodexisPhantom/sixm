@@ -693,6 +693,9 @@ as its metrics line last had it. Its own pass is `sixm_client_overlay_cost_us`. 
 Windows (Consolas, else Arial or Segoe UI), read when the overlay is made: none is shipped, so no font
 licence comes with the client. Nothing in it takes input.
 
+With PengVIn the same switch shows the metrics of the client, a new table each second, as text on PengVIn's
+own overlay: no egui and no font of ours.
+
 **Proton** (Q6, R6): the loader, quinn and the present hook are expected to work. **In v1 there are
 no pages under Wine and Proton**, because Chromium's sandbox starts there and restricts nothing.
 Measured with Wine 9.0 on x86-64 Linux (#476): `CreateRestrictedToken` succeeds and the token is not

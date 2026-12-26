@@ -7,6 +7,9 @@
 
 mod abi;
 mod helper;
+mod input;
+#[cfg(feature = "dev-tools")]
+mod overlay;
 mod process;
 
 use std::fmt::Display;
@@ -14,23 +17,24 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::ptr::{addr_of, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use sixm_common::logging::{self, LoggingGuard};
 use sixm_common::{Config, Role, paths};
-use sixm_game_api::{Input, InputEvent, Key};
+use sixm_game_api::Input as _;
 use sixm_gta6::{Gta6Game, Host, Image, Invoker, SpawnMetrics, Spawner};
 use sixm_telemetry::SystemClock;
 
 pub use abi::{
-    ABI_VERSION, HostApi, LOG_ERROR, LOG_INFO, MemoryApi, ModCallbacks, PROGRAM_NETWORK,
-    ProgramRun, ProgramStarted, ProgramsApi, Utf8,
+    ABI_VERSION, HostApi, InputApi, LOG_ERROR, LOG_INFO, MemoryApi, ModCallbacks, Overlay,
+    PROGRAM_NETWORK, ProgramRun, ProgramStarted, ProgramsApi, Utf8,
 };
-use helper::Connection;
 pub use helper::HELPER;
+use helper::{Connection, Toast};
+use input::PengVinInput;
 use process::PengVin;
 
 use crate::error::Result;
@@ -58,6 +62,7 @@ struct Client {
     frame: Arc<AtomicI64>,
     ticks: TickReader,
     log: ModLog,
+    input: Arc<PengVinInput>,
     fault: bool,
     is_in_game: AtomicBool,
     /// After a fault of ours nothing more is done.
@@ -70,7 +75,7 @@ struct End {
     reports: Sender<News>,
     /// Writes the status file.
     worker: JoinHandle<()>,
-    log: LoggingGuard,
+    log: Arc<LoggingGuard>,
 }
 
 /// What the tick has to tell.
@@ -116,7 +121,7 @@ unsafe fn start(host: *const HostApi, callbacks: *mut ModCallbacks) -> bool {
             addr_of!((*host).size).read() as usize,
         )
     };
-    if version != ABI_VERSION || size < std::mem::offset_of!(HostApi, unused_before_memory) {
+    if version != ABI_VERSION || size < std::mem::offset_of!(HostApi, toast) {
         eprintln!(
             "SixM does not start: it does not know the mod interface {version} of this PengVIn"
         );
@@ -145,7 +150,14 @@ unsafe fn start(host: *const HostApi, callbacks: *mut ModCallbacks) -> bool {
     match start_client(host, log) {
         Ok(true) => {
             callbacks.tick = Some(on_tick);
+            callbacks.on_key = Some(on_key);
+            callbacks.on_mouse = Some(on_mouse);
             callbacks.shutdown = Some(on_shutdown);
+            // A developer's build: no other has the overlay.
+            #[cfg(feature = "dev-tools")]
+            if crate::is_on("SIXM_OVERLAY") {
+                callbacks.overlay = Some(overlay::draw);
+            }
             true
         }
         Ok(false) => false,
@@ -160,7 +172,7 @@ unsafe fn start(host: *const HostApi, callbacks: *mut ModCallbacks) -> bool {
 fn start_client(host: &HostApi, mod_log: ModLog) -> Result<bool> {
     let config = Config::load(Config::default_path(Role::Client))
         .unwrap_or_else(|_| Config::default().with_env_overrides());
-    let log = logging::init(Role::Client, &config.log)?;
+    let log = Arc::new(logging::init(Role::Client, &config.log)?);
     // The hook of this library only: every Rust mod has a standard library of its own.
     std::panic::set_hook(Box::new(|info| tracing::error!(%info, "SixM panicked")));
     // SAFETY: PengVIn's own text, which it keeps as long as the mod.
@@ -195,19 +207,30 @@ fn start_client(host: &HostApi, mod_log: ModLog) -> Result<bool> {
     let report = Report::new(status, sixm_telemetry::paths::status_dir());
     let server = taken.map(|taken| Launch::new(taken, play.build, report.clone()));
     let programs = host.programs;
+    let toast = Toast {
+        ctx: host.ctx,
+        toast: host.toast,
+    };
+    #[cfg(feature = "dev-tools")]
+    let metrics = Arc::clone(&log);
     let (reports, heard) = mpsc::channel();
     let worker = std::thread::Builder::new()
         .name("sixm-worker".to_owned())
         .spawn(move || {
             let connect =
-                || server.and_then(|it| Connection::open(it, programs, &mod_dir, mod_log));
-            work(&report, connect, &heard);
+                || server.and_then(|it| Connection::open(it, programs, &mod_dir, mod_log, toast));
+            let each_second = || {
+                #[cfg(feature = "dev-tools")]
+                overlay::refresh(&metrics);
+            };
+            work(&report, connect, each_second, &heard);
         })?;
     let client = Client {
         slot: TickSlot::new(),
         frame: play.frame,
         ticks: play.ticks,
         log: mod_log,
+        input: play.input,
         fault: std::env::var(FAULT_ENV).is_ok_and(|value| value == "panic"),
         is_in_game: AtomicBool::new(false),
         is_stopped: AtomicBool::new(false),
@@ -246,6 +269,7 @@ struct Play {
     ticker: Ticker,
     frame: Arc<AtomicI64>,
     ticks: TickReader,
+    input: Arc<PengVinInput>,
     /// The build of the game, as the name of its build data file.
     build: String,
 }
@@ -289,8 +313,9 @@ fn set_up(host: &HostApi, status: &mut ClientStatus, log: &LoggingGuard) -> Resu
     let process = PengVin(host.memory);
     let frame = Arc::new(AtomicI64::new(0));
     let spawner = Spawner::new(&data, base..base + size, metrics, Arc::new(SystemClock));
+    let input = Arc::new(PengVinInput::new(host.input));
     let host = Host {
-        input: Arc::new(NoInput),
+        input: Arc::clone(&input) as _,
         tick: Arc::new(ticks.clone()),
         frame: cost.clone(),
     };
@@ -318,6 +343,7 @@ fn set_up(host: &HostApi, status: &mut ClientStatus, log: &LoggingGuard) -> Resu
         ticker: ticker.measured(cost).shown_by(&ticks),
         frame,
         ticks,
+        input,
         build: stem,
     }))
 }
@@ -342,37 +368,25 @@ impl tick::Carrier for Frames {
     }
 }
 
-/// Until the input of PengVIn is taken (part 3 of #505).
-struct NoInput;
-
-impl Input for NoInput {
-    fn capture(&self) -> sixm_game_api::Result<()> {
-        Err(sixm_game_api::Error::NotReady("the input of PengVIn"))
-    }
-
-    fn release(&self) -> sixm_game_api::Result<()> {
-        Ok(())
-    }
-
-    fn captured(&self) -> bool {
-        false
-    }
-
-    fn is_down(&self, _: Key) -> bool {
-        false
-    }
-
-    fn drain(&self, _: &mut Vec<InputEvent>) -> usize {
-        0
-    }
-}
-
 /// Writes the status file when there is news, and once more when the client ends. The server is
 /// joined when the game is: `connect` starts that.
-fn work(report: &Report, connect: impl FnOnce() -> Option<Connection>, heard: &Receiver<News>) {
+fn work(
+    report: &Report,
+    connect: impl FnOnce() -> Option<Connection>,
+    each_second: impl Fn(),
+    heard: &Receiver<News>,
+) {
     let mut connect = Some(connect);
     let mut connection = None;
-    for news in heard {
+    loop {
+        let news = match heard.recv_timeout(Duration::from_secs(1)) {
+            Ok(news) => news,
+            Err(RecvTimeoutError::Timeout) => {
+                each_second();
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
         match news {
             News::InGame => {
                 report.update(|status| status.set_phase(Phase::InGame));
@@ -421,6 +435,8 @@ impl Client {
     fn stop(&self, reason: &'static str) {
         if !self.is_stopped.swap(true, Ordering::Relaxed) {
             tracing::error!(reason, "SixM stops");
+            // Nothing releases the input any more.
+            let _ = self.input.release();
             self.log.say(LOG_ERROR, &format!("SixM stops: {reason}"));
             self.report(News::Stopped(reason));
         }
@@ -449,13 +465,30 @@ impl Client {
 }
 
 unsafe extern "C" fn on_tick(_: usize, frame: u32, _: f64, player_ready: bool) {
+    let Some(client) = CLIENT.get() else {
+        return;
+    };
+    if client.is_stopped.load(Ordering::Relaxed) {
+        return;
+    }
+    // Also without a player: a page keeps the input in a menu too.
+    client.input.frame();
     // In a menu or a loading screen there is no player, and natives have no business.
-    if let Some(client) = CLIENT.get()
-        && player_ready
-        && !client.is_stopped.load(Ordering::Relaxed)
-    {
+    if player_ready {
         client.tick(frame);
     }
+}
+
+unsafe extern "C" fn on_key(_: usize, vk: u8, down: bool, _: u16, _: u8) -> bool {
+    CLIENT
+        .get()
+        .is_some_and(|client| client.input.key(vk, down))
+}
+
+unsafe extern "C" fn on_mouse(_: usize, buttons: u8, dx: i32, dy: i32, wheel: i32) -> bool {
+    CLIENT
+        .get()
+        .is_some_and(|client| client.input.mouse(buttons, dx, dy, wheel))
 }
 
 unsafe extern "C" fn on_shutdown(_: usize) {
@@ -464,6 +497,7 @@ unsafe extern "C" fn on_shutdown(_: usize) {
     };
     client.is_stopped.store(true, Ordering::Relaxed);
     let _ = catch_unwind(AssertUnwindSafe(|| {
+        let _ = client.input.release();
         let end = client
             .end
             .lock()

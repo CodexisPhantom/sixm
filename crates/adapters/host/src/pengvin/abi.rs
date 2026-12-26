@@ -47,11 +47,16 @@ pub struct HostApi {
     pub data_dir: Utf8,
     pub ctx: usize,
     pub log: unsafe extern "C" fn(ctx: usize, level: u8, message: Utf8),
-    /// `toast`, `actions`, `config` and `natives`.
-    pub unused_before_memory: [usize; 22],
+    /// A short message over the game.
+    pub toast: unsafe extern "C" fn(ctx: usize, message: Utf8, duration_ms: u32),
+    /// `actions`, `config` and `natives`.
+    pub unused_before_memory: [usize; 21],
     pub memory: MemoryApi,
-    /// `hooks`, `input`, `audio`, `events` and `world`.
-    pub unused_after_memory: [usize; 50],
+    /// `hooks`.
+    pub unused_before_input: [usize; 8],
+    pub input: InputApi,
+    /// `audio`, `events` and `world`.
+    pub unused_after_input: [usize; 33],
     /// The folder of the mod.
     pub mod_dir: Utf8,
     /// What lies between, ABI 1.1 to 1.3 and the screens of 1.4.
@@ -103,6 +108,27 @@ pub struct ProgramStarted {
 /// `network = true`.
 pub const PROGRAM_NETWORK: u32 = 1;
 
+/// `pengvin_input_api_t`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct InputApi {
+    pub ctx: usize,
+    /// Takes (`true`) or gives back the input that only one mod has at a time. `false` when another
+    /// mod has it.
+    pub focus: extern "C" fn(ctx: usize, active: bool) -> bool,
+    /// Keeps the game from the inputs of `mask` for one frame.
+    pub block_title: extern "C" fn(ctx: usize, mask: u32),
+    /// Whether the key with this Windows virtual-key code is held.
+    pub is_key_down: extern "C" fn(vk: u8) -> bool,
+    /// `pad_state`, `pad_vendor` and `pointer_pos`.
+    pub unused: [usize; 3],
+    pub set_cursor_visible: extern "C" fn(ctx: usize, visible: bool),
+    pub window_focused: extern "C" fn() -> bool,
+}
+
+/// Every input of the game: keyboard, pad buttons for menus, the whole pad, mouse.
+pub const BLOCK_ALL: u32 = 0b1111;
+
 /// `pengvin_memory_api_t`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -126,7 +152,7 @@ pub struct ModCallbacks {
     pub size: u32,
     pub user: usize,
     pub tick: Option<unsafe extern "C" fn(user: usize, frame: u32, dt: f64, player_ready: bool)>,
-    pub overlay: Option<unsafe extern "C" fn(user: usize, surface: *const ())>,
+    pub overlay: Option<unsafe extern "C" fn(user: usize, surface: *const Overlay)>,
     pub on_key: Option<
         unsafe extern "C" fn(user: usize, vk: u8, down: bool, repeats: u16, modifiers: u8) -> bool,
     >,
@@ -136,6 +162,34 @@ pub struct ModCallbacks {
     pub on_gamepad:
         Option<unsafe extern "C" fn(user: usize, slot: u32, connected: bool, pad: *mut ()) -> u32>,
     pub shutdown: Option<unsafe extern "C" fn(user: usize)>,
+}
+
+/// `pengvin_overlay_t`, up to the last function we call. It is lent for one call of the overlay
+/// callback.
+#[repr(C)]
+pub struct Overlay {
+    /// Size of the whole table of this PengVIn.
+    pub size: u32,
+    pub ctx: usize,
+    pub width: f32,
+    pub height: f32,
+    /// `rect`, `outline` and `line`.
+    pub unused: [usize; 3],
+    /// Colors from 0 to 1, `align` 0 for left.
+    pub text: unsafe extern "C" fn(
+        ctx: usize,
+        x: f32,
+        y: f32,
+        text: Utf8,
+        scale: f32,
+        r: f32,
+        g: f32,
+        b: f32,
+        a: f32,
+        align: i32,
+    ),
+    pub measure:
+        unsafe extern "C" fn(ctx: usize, text: Utf8, scale: f32, width: *mut f32, height: *mut f32),
 }
 
 /// The major version of the interface, which both sides check.
@@ -164,18 +218,39 @@ mod tests {
                 offset_of!(HostApi, mod_id),
                 offset_of!(HostApi, data_dir),
                 offset_of!(HostApi, ctx),
-                offset_of!(HostApi, log),
-                offset_of!(HostApi, memory),
             ),
-            (0, 4, 8, 16, 20, 24, 40, 56, 64, 248)
+            (0, 4, 8, 16, 20, 24, 40, 56)
         );
         assert_eq!(
             (
+                offset_of!(HostApi, log),
+                offset_of!(HostApi, toast),
+                offset_of!(HostApi, memory),
+                offset_of!(HostApi, input),
                 offset_of!(HostApi, mod_dir),
                 offset_of!(HostApi, programs),
                 size_of::<HostApi>(),
             ),
-            (704, 1200, 1216)
+            (64, 72, 248, 368, 704, 1200, 1216)
+        );
+        assert_eq!(
+            (
+                size_of::<InputApi>(),
+                offset_of!(InputApi, is_key_down),
+                offset_of!(InputApi, set_cursor_visible),
+                offset_of!(InputApi, window_focused),
+            ),
+            (72, 24, 56, 64)
+        );
+        assert_eq!(
+            (
+                offset_of!(Overlay, ctx),
+                offset_of!(Overlay, width),
+                offset_of!(Overlay, text),
+                offset_of!(Overlay, measure),
+                size_of::<Overlay>(),
+            ),
+            (8, 16, 48, 56, 64)
         );
         assert_eq!(
             (

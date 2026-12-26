@@ -35,6 +35,7 @@ use windows::core::{HRESULT, IUnknown, Interface};
 
 use crate::detour;
 use crate::error::{Error, Result};
+use crate::is_on;
 use crate::metrics;
 use crate::tick::FrameCost;
 
@@ -202,18 +203,6 @@ pub(crate) fn init_spike_overlay() -> Result<()> {
 /// `SIXM_NO_PRESENT_HOOK=1` leaves DXGI alone, to measure what the hook costs (B2).
 pub(crate) fn is_switched_off() -> bool {
     is_on("SIXM_NO_PRESENT_HOOK")
-}
-
-fn is_on(variable: &str) -> bool {
-    parse_switch(std::env::var(variable).ok().as_deref())
-}
-
-/// A switch is on only for who asks for it.
-fn parse_switch(value: Option<&str>) -> bool {
-    matches!(
-        value.map(str::trim),
-        Some(text) if matches!(text.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
-    )
 }
 
 /// The LUID of the adapter that the game draws with, `HighPart` in the upper half, once a swap
@@ -774,7 +763,8 @@ mod tests {
     mod maker;
 
     use super::swap_chain::{Registry, SwapChainKey, WindowFacts};
-    use super::{SpikeFrameSource, parse_switch, whole_frame};
+    use super::{SpikeFrameSource, whole_frame};
+    use crate::parse_switch;
     use sixm_ui::FrameSource;
     use windows::Win32::UI::WindowsAndMessaging::{
         WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
